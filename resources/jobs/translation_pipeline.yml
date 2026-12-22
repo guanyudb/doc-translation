@@ -12,6 +12,8 @@
 resources:
   jobs:
     doc_translation_pipeline:
+      lifecycle:
+        prevent_destroy: true
       name:        doc-translation · auto-translate pipeline
       description: |
         File-arrival trigger on raw_documents/. Scans for unpaired DOCX and
@@ -81,10 +83,15 @@ resources:
       # races with directory creation. Postdeploy adds the trigger via
       # Jobs API update AFTER it creates the subdirs.
 
-      run_as:
-        user_name: ${var.workspace_user_email}
+      # No run_as: the job runs as whoever deployed the bundle (a user or a
+      # service principal). That identity needs the model, the volume, the
+      # Delta tables and the warehouse.
 
-      max_concurrent_runs: 2
+      # One run at a time; extra starts (uploads + the file trigger) wait in the
+      # queue, so a file is never translated by two runs at once.
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
       timeout_seconds:     21600
 
       tags:

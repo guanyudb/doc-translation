@@ -18,6 +18,8 @@ include:
   - variables.yml
   - resources/*.yml
   - resources/**/*.yml
+  # Per-install targets (gitignored): written by install/Install, or by hand.
+  - deploy/targets/*.yml
 
 sync:
   paths: [.]
@@ -39,6 +41,10 @@ sync:
     - "legacy/**"
     - demo_docs
     - "demo_docs/**"
+    # In-workspace install tooling and per-install config aren't part of the app.
+    - "install/**"
+    - "genie/**"
+    - "deploy/**"
 
 targets:
   # Default target — customer fills in variable-overrides.json with their values.

@@ -13,12 +13,13 @@
 #   * `.databricks/bundle/<target>/variable-overrides.json` populated from
 #     `variable-overrides.example.json`
 #
-# The 5-step ordering (deploy guide §"The 5-step ordering"):
-#   1. (Streamlit — no build step needed)
-#   2. Seed secrets (idempotent)
-#   3. bundle deploy
-#   4. bundle run postdeploy_setup (GRANTs + DDL)
-#   5. bundle run app (source push + start)
+# Steps:
+#   0. build the frontend into static/ (skipped if already built)
+#   1. preview the deploy; stop before anything is deleted or recreated
+#   2. bundle deploy
+#   3. setup job: grants what the deployer can, lists the rest as admin requests
+#   4. bundle run app (source push + start)
+#   5. let the app start the pipeline job
 
 set -euo pipefail
 
@@ -36,7 +37,6 @@ if [[ ! -f "$OVERRIDES" ]]; then
     exit 1
 fi
 
-SCOPE=$(python3 -c "import json,sys; print(json.load(open('$OVERRIDES')).get('secret_scope','doc_translation_config'))")
 
 # Step 0 — build the React frontend into static/ (unless already built).
 # The Apps runtime has no Node, so the SPA must be prebuilt and shipped as
@@ -51,62 +51,39 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     fi
 fi
 
-# Step 1 — seed secrets BEFORE bundle deploy.
-#
-# Apps' secret resource bindings are validated EAGERLY at app create/update
-# time, not lazily at app start. So `bundle deploy` will 404 on the app
-# update if the secret keys don't exist yet. We seed them here from
-# variable-overrides.json so the bundle deploy passes validation.
-echo "==> step 1: seed secret scope + per-config secrets ($SCOPE)"
-databricks secrets create-scope "$SCOPE" $EXTRA_FLAGS 2>/dev/null \
-    || echo "    (scope already exists — ok)"
+# Step 1 — preview the deploy and stop before anything is deleted or recreated.
+# A changed name (app, schema, volume) makes the bundle replace the resource, and
+# replacing it loses what's in it. lifecycle.prevent_destroy in resources/ blocks
+# that at deploy time too; this stops earlier with a readable list.
+echo "==> step 1: preview changes"
+PLAN_JSON=$(mktemp)
+databricks bundle plan -t "$TARGET" -o json $EXTRA_FLAGS > "$PLAN_JSON"
+PLAN_JSON="$PLAN_JSON" ALLOW="${ALLOW_DESTRUCTIVE:-0}" python3 <<'PYGATE'
+import json, os, sys
+plan = json.load(open(os.environ["PLAN_JSON"])).get("plan") or {}
+counts, risky = {}, []
+for key, entry in plan.items():
+    action = entry.get("action") or "skip"
+    counts[action] = counts.get(action, 0) + 1
+    if action in ("delete", "recreate") and not entry.get("state_only") and not entry.get("gone"):
+        risky.append((action, key))
+print("    " + (", ".join(f"{n} to {a}" for a, n in sorted(counts.items())) or "no changes"))
+for action, key in risky:
+    print(f"    !! would {action.upper()}: {key}")
+if risky and os.environ.get("ALLOW") != "1":
+    print("    Stopped: this deploy would delete or recreate resources, and their data.")
+    print("    Usually a name in your config changed. To go ahead anyway: ALLOW_DESTRUCTIVE=1 ./deploy.sh ...")
+    sys.exit(2)
+PYGATE
+rm -f "$PLAN_JSON"
 
-# POSIX-safe key=value parsing. Earlier attempts used `IFS=$'\t' read ...`
-# but ANSI-C quoting isn't available in dash (which the Databricks Web
-# Terminal's compute env uses as /bin/sh). Here Python emits one
-# `key=value` line per secret; bash splits on the FIRST `=` using
-# parameter expansion — works in any POSIX shell.
-PYREAD='import json, os
-d = json.load(open(os.environ["OVR"]))
-uc = d.get("uc_catalog","")
-sc = d.get("uc_schema","doc_translation")
-vn = d.get("uc_volume_name","doc-translation")
-pairs = [
-    ("pg_schema",         d.get("pg_schema","doc_translation")),
-    ("lakebase_project",  d.get("lakebase_project","")),
-    ("lakebase_branch",   d.get("lakebase_branch","production")),
-    ("volume_root",       f"/Volumes/{uc}/{sc}/{vn}"),
-    ("delta_catalog",     uc),
-    ("delta_schema",      sc),
-    ("app_title",         d.get("app_title","Doc Translation Review")),
-    ("app_logo_url",      d.get("app_logo_url","")),
-    ("app_logo_alt",      d.get("app_logo_alt","")),
-    # Admins who may change Settings — the deploying user by default; set
-    # `app_admin_emails` (comma-separated) in overrides to add more.
-    ("admin_emails",      d.get("app_admin_emails") or d.get("workspace_user_email","")),
-]
-for k, v in pairs:
-    print(f"{k}={v}")'
-
-# Empty string is a valid secret value (e.g. a blank branding field). The CLI
-# rejects empty `--string-value`, so substitute a single space; the app
-# config.py treats both empty and whitespace-only as None.
-OVR="$OVERRIDES" python3 -c "$PYREAD" | while IFS= read -r LINE; do
-    KEY="${LINE%%=*}"
-    VALUE="${LINE#*=}"
-    [ -z "$VALUE" ] && VALUE=" "
-    databricks secrets put-secret "$SCOPE" "$KEY" --string-value "$VALUE" $EXTRA_FLAGS
-    echo "    put $SCOPE/$KEY = ${VALUE:- (empty)}"
-done
-
-# Step 2 — bundle deploy (creates UC schema/volume, app + bindings, postdeploy job).
-# --force-lock overrides any stale deploy lock left by a previous run that
-# crashed before releasing. Safe here because deploy.sh is the canonical
-# orchestrator for this bundle (no concurrent multi-user deploys assumed).
+# Step 2 — bundle deploy (the plan above already passed the gate).
+# A lock means someone else is deploying this target right now. If a crashed
+# run left a stale lock, re-run with FORCE_LOCK=1.
 echo "==> step 2: bundle deploy"
-databricks bundle deploy -t "$TARGET" --auto-approve --force-lock $EXTRA_FLAGS
+databricks bundle deploy -t "$TARGET" --auto-approve ${FORCE_LOCK:+--force-lock} $EXTRA_FLAGS
 
-# Step 3 — postdeploy job: Lakebase DDL + GRANTs + Delta tables + Volume dirs
+# Step 3 — setup job: Lakebase DDL, the app's grants (or admin requests), Delta tables, volume dirs, trigger
 echo "==> step 3: postdeploy_setup"
 databricks bundle run -t "$TARGET" doc_translation_postdeploy_setup $EXTRA_FLAGS
 

@@ -69,6 +69,11 @@ export function SettingsView({
   }
 
   const modelMissing = !model.trim();
+  // Mirrors server/model_policy.is_unity_gateway_endpoint: catalog.schema.endpoint.
+  const gatewayRequired = loaded?.require_unity_gateway !== false;
+  const parts = model.trim().split(".");
+  const isGatewayName = parts.length === 3 && parts.every((p) => p.trim().length > 0);
+  const modelInvalid = gatewayRequired && !modelMissing && !isGatewayName;
 
   return (
     <div className="mx-auto max-w-2xl space-y-6">
@@ -92,16 +97,27 @@ export function SettingsView({
       {/* Model */}
       <section className="space-y-2 rounded-lg border bg-card p-4">
         <label className="block text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          Translation model — FMAPI / AI Gateway endpoint
+          {gatewayRequired
+            ? "Translation model — Unity AI Gateway endpoint"
+            : "Translation model — Unity AI Gateway or model-serving endpoint"}
         </label>
         <Input
           value={model}
           onChange={(e) => setModel(e.target.value)}
-          placeholder="databricks-claude-sonnet-4-6"
+          placeholder={gatewayRequired ? "catalog.schema.endpoint" : "catalog.schema.endpoint or databricks-claude-sonnet-4-6"}
+          aria-invalid={modelInvalid}
         />
+        {modelInvalid && (
+          <p className="text-xs text-destructive">
+            This deployment only accepts Unity AI Gateway endpoints, named
+            catalog.schema.endpoint.
+          </p>
+        )}
         <p className="text-xs text-muted-foreground">
-          The serving endpoint the translation pipeline calls. Applies to documents
-          translated after you save (in-flight runs keep their current model).
+          {gatewayRequired
+            ? "Model calls go through Unity AI Gateway, so access, usage and guardrails are governed in Unity Catalog. "
+            : "A three-part name is called through Unity AI Gateway; a plain name calls a model-serving endpoint directly. "}
+          Applies to documents translated after you save (in-flight runs keep their current model).
         </p>
       </section>
 
@@ -164,7 +180,7 @@ export function SettingsView({
             <RotateCcw /> Reset
           </Button>
         )}
-        <Button onClick={save} disabled={busy || modelMissing}>
+        <Button onClick={save} disabled={busy || modelMissing || modelInvalid}>
           {busy ? <Loader2 className="animate-spin" /> : firstRun ? <CheckCircle2 /> : <Save />}
           {firstRun ? "Save & start" : "Save settings"}
         </Button>

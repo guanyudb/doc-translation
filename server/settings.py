@@ -19,7 +19,7 @@ import datetime
 import json
 import os
 
-from . import config, volume
+from . import config, model_policy, volume
 
 SETTINGS_PATH = f"{config.VOLUME_ROOT}/config/settings.json"
 
@@ -36,8 +36,16 @@ _cache: dict | None = None
 def _defaults() -> dict:
     """Deploy-time defaults from env / bundle vars, used until the app is
     configured (or for any field the saved settings omit)."""
+    # Deploy-time model (bundle variable, written to deployment.json by the setup
+    # job) pre-fills first-run Settings. A plain serving-endpoint default is
+    # dropped when the deployment is Gateway-only, so the form starts empty
+    # rather than pre-filled with a value Save would reject.
+    model = (model_policy.deploy_default_endpoint()
+             or os.environ.get("TRANSLATION_MODEL_ENDPOINT", "databricks-claude-sonnet-4-6"))
+    if model_policy.gateway_required() and not model_policy.is_unity_gateway_endpoint(model):
+        model = ""
     return {
-        "model_endpoint": os.environ.get("TRANSLATION_MODEL_ENDPOINT", "databricks-claude-sonnet-4-6"),
+        "model_endpoint": model,
         "target_language": os.environ.get("TRANSLATION_TARGET_LANGUAGE", "English"),
         "app_title": config.APP_TITLE,
         "logo_url": config.APP_LOGO_URL,
@@ -86,6 +94,9 @@ def save(patch: dict, actor: str = "system") -> dict:
     for k in ("logo_url", "logo_alt"):
         if isinstance(cur.get(k), str) and not cur[k].strip():
             cur[k] = None
+    # Enforce the deployment's model policy on the model the pipeline will use.
+    # Raises model_policy.ModelPolicyError (a ValueError) → 400 in the API.
+    cur["model_endpoint"] = model_policy.check(cur.get("model_endpoint"))
     cur["is_configured"] = True
     cur["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     cur["updated_by"] = actor

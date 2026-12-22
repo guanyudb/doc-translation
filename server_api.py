@@ -38,6 +38,7 @@ from server import confidence as conf_mod
 from server import glossary as glossary_mod
 from server import prompts as prompts_mod
 from server import settings as settings_mod
+from server import model_policy
 from server import playground as playground_mod
 from server import pdf_render, pdf_layout
 from server.db import pool
@@ -369,6 +370,7 @@ def get_config():
         "is_admin": auth.is_admin(),
         "target_language": s["target_language"],
         "model_endpoint": s["model_endpoint"],
+        "require_unity_gateway": model_policy.gateway_required(),
         "is_configured": s["is_configured"],
         "delta_sync_enabled": delta_sync.enabled(),
         "title": s["app_title"],
@@ -387,7 +389,8 @@ def get_config():
 def get_settings():
     """Full settings document for the Settings page (force-reads the Volume so
     an admin sees the persisted truth, not a possibly-stale cache)."""
-    return settings_mod.load(force=True)
+    return {**settings_mod.load(force=True),
+            "require_unity_gateway": model_policy.gateway_required(force=True)}
 
 
 def _require_admin() -> None:
@@ -406,7 +409,10 @@ def put_settings(patch: dict = Body(...)):
     _require_admin()
     if not isinstance(patch, dict):
         raise HTTPException(400, "body must be a JSON object")
-    saved = settings_mod.save(patch, actor=auth.reviewer())
+    try:
+        saved = settings_mod.save(patch, actor=auth.reviewer())
+    except model_policy.ModelPolicyError as e:
+        raise HTTPException(400, str(e))
     _logo_cache.clear()  # a changed logo path/file should take effect at once
     return saved
 
@@ -714,6 +720,25 @@ def _pipeline_job_id_for_deployment() -> int | None:
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _start_pipeline_best_effort() -> bool:
+    """Start this deployment's pipeline job now. Uploads call this instead of
+    relying only on the file-arrival trigger, which needs file events on the
+    storage location and never fires where they can't be provisioned. The job
+    allows one run at a time and queues the rest, so a run started here plus a
+    trigger-fired run never process the same file twice. Best-effort: the
+    trigger remains the fallback."""
+    job_id = _pipeline_job_id_for_deployment()
+    if job_id is None:
+        log.warning("pipeline job not found; relying on the file-arrival trigger")
+        return False
+    try:
+        config.w().jobs.run_now(job_id=job_id)
+        return True
+    except Exception:
+        log.exception("could not start pipeline job %s; relying on the file-arrival trigger", job_id)
+        return False
+
+
 def _retranslate_via_job(pair_id: str, match: dict, prompt: dict, *, ext: str) -> dict:
     """Rewrite the `.prompt` sidecar with the chosen instruction, run THIS
     deployment's pipeline job, then drop the old translated output so the watcher
@@ -967,7 +992,9 @@ def upload_document(
     # an in-app daemon thread that a restart could silently drop — now it's a job.)
     volume.upload_docx(dest, data)
 
-    how = "Translation runs on file arrival"
+    # The document is written last, so the pipeline sees it with all its sidecars.
+    how = ("Translation has started" if _start_pipeline_best_effort()
+           else "Translation runs on file arrival")
     if renamed_from:
         message = (
             f"A document named {renamed_from} already exists, so this was uploaded "
@@ -1598,9 +1625,10 @@ def playground_run(
         body = p["body"]
 
     s = settings_mod.load()
-    model_endpoint = (s.get("model_endpoint") or "").strip()
-    if not model_endpoint:
-        raise HTTPException(400, "no model endpoint configured — set one in Settings first")
+    try:
+        model_endpoint = model_policy.check(s.get("model_endpoint"))
+    except model_policy.ModelPolicyError as e:
+        raise HTTPException(400, str(e))
     target = (target_lang or s.get("target_language") or "").strip()
     if not target:
         raise HTTPException(400, "target_lang is required")

@@ -1,6 +1,8 @@
 resources:
   schemas:
     doc_translation_schema:
+      lifecycle:
+        prevent_destroy: true
       catalog_name: ${var.uc_catalog}
       name:         ${var.uc_schema}
       comment: |

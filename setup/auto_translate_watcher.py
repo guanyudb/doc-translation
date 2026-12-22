@@ -97,10 +97,36 @@ try:
 except Exception as _e:
     print(f"  (settings.json read skipped: {_e})")
 
+# Model policy (mirrors server/model_policy.py): Gateway-only unless the setup job
+# wrote require_unity_gateway=false to config/deployment.json. A missing file
+# means the default (Gateway-only). Checked once here; each file then fails with
+# this message in bronze_documents (visible in the app) instead of translating.
+require_unity_gateway = True
+try:
+    _dep_path = f"{_vol_root}/config/deployment.json"
+    if os.path.exists(_dep_path):
+        with open(_dep_path, "r", encoding="utf-8") as _fh:
+            _v = json.load(_fh).get("require_unity_gateway")
+        if _v is not None:
+            require_unity_gateway = str(_v).strip().lower() not in ("false", "0", "no", "off")
+except Exception as _e:
+    print(f"  (deployment.json read skipped: {_e}; defaulting to Gateway-only)")
+_mp = model_endpoint.split(".")
+model_policy_error = None
+if not model_endpoint:
+    model_policy_error = "No model endpoint is configured. Set one in the app's Settings."
+elif require_unity_gateway and not (len(_mp) == 3 and all(x.strip() for x in _mp)):
+    model_policy_error = (
+        f"'{model_endpoint}' is not a Unity AI Gateway endpoint. This deployment only "
+        "accepts Unity AI Gateway endpoints, named catalog.schema.endpoint. Update the "
+        "model in the app's Settings, or redeploy with require_unity_gateway set to false.")
+
 print(f"raw_dir         : {raw_dir}")
 print(f"translated_dir  : {translated_dir}")
 print(f"target_language : {target_language} (slug={lang_slug})")
 print(f"model_endpoint  : {model_endpoint}")
+print(f"model policy    : {'Unity AI Gateway only' if require_unity_gateway else 'Gateway or serving'}"
+      f"{'  -> BLOCKED: ' + model_policy_error if model_policy_error else ''}")
 print(f"translator      : {translator_nb_path}")
 print(f"bronze table    : {bronze_fqn}")
 
@@ -389,6 +415,8 @@ for f in unpaired:
     # which is reliable on serverless Volume FUSE — unlike random-access
     # zipfile reads against the FUSE mount, which fail with OSError [Errno 5].
     try:
+        if model_policy_error:
+            raise RuntimeError(model_policy_error)
         if f["ext"] == ".pdf":
             # PDF path: parse (ai_parse_document on the warehouse) + translate +
             # write the .pdf.json artifact. Same JSON exit contract (carries
@@ -407,6 +435,7 @@ for f in unpaired:
                     "max_workers":          max_workers,
                     "enable_batching":      enable_batching,
                     "batch_size":           batch_size,
+                    "require_unity_gateway": "true" if require_unity_gateway else "false",
                 },
             )
         else:
@@ -425,6 +454,7 @@ for f in unpaired:
                     "custom_system_prompt":   prompt_body,
                     "enable_batching":        enable_batching,
                     "batch_size":             batch_size,
+                    "require_unity_gateway":  "true" if require_unity_gateway else "false",
                 },
             )
         out_path = f["expected_output"]
