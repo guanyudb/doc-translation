@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import time
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 
@@ -140,6 +141,53 @@ def discover(w) -> dict:
     return out
 
 
+def lakebase_compute(w, cfg: InstallConfig) -> dict:
+    """The install's Lakebase compute (the branch's primary endpoint): its state and
+    whether it scales to zero. With scale-to-zero on, the endpoint reports an idle
+    timeout; with it off, the spec has no_suspension and there's no timeout."""
+    ep = f"projects/{cfg.lakebase_project}/branches/{cfg.lakebase_branch}/endpoints/primary"
+    d = w.api_client.do("GET", f"/api/2.0/postgres/{ep}")
+    st, spec = d.get("status") or {}, d.get("spec") or {}
+    return {"endpoint": ep, "state": st.get("current_state"),
+            "scale_to_zero": bool(st.get("suspend_timeout_duration")) and not spec.get("no_suspension"),
+            "suspend_after": st.get("suspend_timeout_duration"),
+            "host": (st.get("hosts") or {}).get("host")}
+
+
+LAKEBASE_FIX = "In a cell, run: lib.show(lib.keep_lakebase_awake(w, cfg))"
+
+
+def keep_lakebase_awake(w, cfg: InstallConfig) -> dict:
+    """Turn scale-to-zero off on the install's Lakebase compute, which also wakes it.
+    Databricks creates the app's database role on this compute whenever the app starts or
+    deploys, and that times out ("Failed to grant permission on the resource postgres:
+    DEADLINE_EXCEEDED") if the compute is suspended. Leaves a small always-on cost."""
+    def wait_active(tries=24):
+        for _ in range(tries):
+            c = lakebase_compute(w, cfg)
+            if c["state"] == "ACTIVE":
+                return c
+            time.sleep(5)
+        return c
+    c = lakebase_compute(w, cfg)
+    if c["scale_to_zero"]:
+        w.api_client.do("PATCH", f"/api/2.0/postgres/{c['endpoint']}",
+                        query={"update_mask": "spec.no_suspension"},
+                        body={"spec": {"no_suspension": True}})
+        print(f"Turned scale-to-zero off on {c['endpoint']}.")
+        c = wait_active()   # turning scale-to-zero off resumes a suspended compute
+    if c["state"] != "ACTIVE":
+        # Fallback: a connection wakes a suspended compute.
+        import psycopg
+        token = w.api_client.do("POST", "/api/2.0/postgres/credentials", body={"endpoint": c["endpoint"]})["token"]
+        with psycopg.connect(host=c["host"], dbname="databricks_postgres", user=_me(w), password=token,
+                             sslmode="require", connect_timeout=120) as conn:
+            conn.execute("SELECT 1")
+        print("Woke the compute.")
+        c = wait_active()
+    return c
+
+
 def preflight(w, cfg: InstallConfig) -> list[Check]:
     """Read-only checks of everything the deploy needs. Changes nothing."""
     checks: list[Check] = []
@@ -195,6 +243,16 @@ def preflight(w, cfg: InstallConfig) -> list[Check]:
         add("Lakebase", "ok" if eps else "fail",
             f"project {cfg.lakebase_project}, branch {cfg.lakebase_branch}, endpoints {states}",
             "" if eps else "Check the branch name (new projects use 'production').")
+        if eps:
+            c = lakebase_compute(w, cfg)
+            if c["state"] != "ACTIVE":
+                add("Lakebase compute", "fail", f"the compute is {c['state'] or 'not running'} (scaled to zero)",
+                    "Deploying needs it running: Databricks creates the app's database role on it. " + LAKEBASE_FIX)
+            elif c["scale_to_zero"]:
+                add("Lakebase compute", "warn", f"the compute scales to zero after {c['suspend_after']} idle",
+                    "If it's suspended while the app starts, the deploy times out. " + LAKEBASE_FIX)
+            else:
+                add("Lakebase compute", "ok", "running, with scale-to-zero off")
         owner = (proj.get("status") or {}).get("owner") or proj.get("creator")
         if owner and owner != me:
             add("Lakebase access", "warn", f"the project belongs to {owner}",
@@ -300,6 +358,12 @@ def finish(w, cfg: InstallConfig) -> dict:
     if not (run.state and run.state.result_state and run.state.result_state.value == "SUCCESS"):
         raise RuntimeError(f"Setup failed: {(out.error or '')[:500]}\nRun: {run.run_page_url}")
     result = json.loads(out.notebook_output.result) if (out.notebook_output and out.notebook_output.result) else {}
+    lb = lakebase_compute(w, cfg)
+    if lb["state"] != "ACTIVE":
+        raise RuntimeError(
+            f"The Lakebase compute is {lb['state'] or 'not running'}. Databricks creates the app's database "
+            f"role on it while the app starts, and that times out on a suspended compute. {LAKEBASE_FIX}, "
+            "then run Finish again.")
     compute = w.apps.get(cfg.app_name).compute_status
     state = compute.state.value if compute and compute.state else "STOPPED"
     if state in ("STOPPED", "ERROR"):
