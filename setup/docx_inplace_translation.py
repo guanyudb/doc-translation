@@ -62,6 +62,7 @@ dbutils.widgets.text("custom_system_prompt", "",
 dbutils.widgets.dropdown("enable_batching", "true", ["true", "false"],
                         "Group small segments into one model request (cost)")
 dbutils.widgets.text("batch_size", "8", "Max small segments per batched request")
+dbutils.widgets.text("require_unity_gateway", "true", "Only accept Unity AI Gateway model endpoints")
 
 input_path = dbutils.widgets.get("input_path").strip()
 output_dir = dbutils.widgets.get("output_dir").strip().rstrip("/")
@@ -76,6 +77,17 @@ try:
     batch_size = max(1, int(dbutils.widgets.get("batch_size")))
 except ValueError:
     batch_size = 8
+
+# Model policy (mirrors server/model_policy.py): Gateway-only unless the watcher
+# passes require_unity_gateway=false. Fail fast, before any parsing or model calls.
+require_unity_gateway = (dbutils.widgets.get("require_unity_gateway").strip().lower()
+                         not in ("false", "0", "no", "off"))
+_mp = model_endpoint.split(".")
+if require_unity_gateway and not (len(_mp) == 3 and all(x.strip() for x in _mp)):
+    raise ValueError(
+        f"'{model_endpoint}' is not a Unity AI Gateway endpoint. This deployment only "
+        "accepts Unity AI Gateway endpoints, named catalog.schema.endpoint.")
+
 # Not .strip() — a custom prompt's leading/trailing whitespace could be
 # intentional; only treat it as "unset" when it's blank.
 custom_system_prompt = dbutils.widgets.get("custom_system_prompt")

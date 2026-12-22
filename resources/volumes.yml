@@ -1,6 +1,8 @@
 resources:
   volumes:
     doc_translation_volume:
+      lifecycle:
+        prevent_destroy: true
       catalog_name: ${var.uc_catalog}
       schema_name:  ${var.uc_schema}
       name:         ${var.uc_volume_name}

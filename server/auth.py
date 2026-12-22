@@ -54,10 +54,10 @@ def reviewer() -> str:
 
 
 def _admin_set() -> set[str]:
-    """Configured admin emails, lowercased. Sourced from APP_ADMIN_EMAILS
-    (the `admin_emails` secret — the deployer by default), comma/semicolon
-    separated."""
-    raw = os.environ.get("APP_ADMIN_EMAILS") or ""
+    """Configured admin emails, lowercased, comma/semicolon separated. From
+    APP_ADMIN_EMAILS (bundle variable `app_admin_emails`); when that's blank,
+    the deploying identity (APP_DEPLOYED_BY, set by the bundle) is the admin."""
+    raw = (os.environ.get("APP_ADMIN_EMAILS") or "").strip() or (os.environ.get("APP_DEPLOYED_BY") or "")
     return {e.strip().lower() for e in raw.replace(";", ",").split(",") if e.strip()}
 
 

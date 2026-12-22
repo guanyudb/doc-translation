@@ -1,94 +1,62 @@
-# Databricks App definition + resource bindings.
+# Databricks App definition.
 #
-# Resource bindings auto-create env vars for the App service principal:
-#   * postgres binding → PGHOST, PGDATABASE, PGUSER, PGPORT, PGSSLMODE
-#   * sql_warehouse binding → DATABRICKS_WAREHOUSE_ID (when also declared with
-#     valueFrom in app.yaml — per deploy-guide gotcha #1).
-
+# Runtime config lives here (`config`), not in app.yaml, so bundle variables are
+# substituted directly. There's no secret scope to create or keep in sync.
+#
+# Only one resource binding: Lakebase. It needs CAN MANAGE on the Lakebase
+# project, which the deployer has when they own the project. The app's other
+# access (the volume, the Delta tables, the SQL warehouse, the model endpoint)
+# is granted by the setup job, which does what the deployer's own permissions
+# allow and lists the rest as admin requests, instead of failing the deploy
+# (a warehouse binding would require CAN MANAGE on the warehouse).
 resources:
   apps:
     doc_translation_app:
       name:        ${var.app_name}
       description: Compliance-grade reviewer + auto-translation pipeline for clinical DOCX
       source_code_path: ${workspace.file_path}
-
+      lifecycle:
+        # A deploy that would delete or recreate the app (e.g. a changed
+        # app_name) fails instead of silently replacing it.
+        prevent_destroy: true
+      config:
+        command: ["uvicorn", "server_api:app", "--host", "0.0.0.0", "--port", "8000"]
+        env:
+          # PGHOST / PGPORT / PGDATABASE / PGUSER / PGSSLMODE come from the
+          # `postgres` binding below.
+          - name: PGSCHEMA
+            value: ${var.pg_schema}
+          - name: LAKEBASE_PROJECT
+            value: ${var.lakebase_project}
+          - name: LAKEBASE_BRANCH
+            value: ${var.lakebase_branch}
+          - name: VOLUME_ROOT
+            value: /Volumes/${var.uc_catalog}/${var.uc_schema}/${var.uc_volume_name}
+          - name: DELTA_CATALOG
+            value: ${var.uc_catalog}
+          - name: DELTA_SCHEMA
+            value: ${var.uc_schema}
+          - name: DATABRICKS_WAREHOUSE_ID
+            value: ${var.warehouse_id}
+          - name: APP_TITLE
+            value: ${var.app_title}
+          # Optional values get a leading space: the CLI rejects env values that
+          # resolve to an empty string, and the app trims whitespace, so a blank
+          # variable still means "not set".
+          - name: APP_LOGO_URL
+            value: " ${var.app_logo_url}"
+          - name: APP_LOGO_ALT
+            value: " ${var.app_logo_alt}"
+          # Settings admins. Blank → the deploying identity (APP_DEPLOYED_BY).
+          - name: APP_ADMIN_EMAILS
+            value: " ${var.app_admin_emails}"
+          - name: APP_DEPLOYED_BY
+            value: ${workspace.current_user.userName}
       resources:
-        # ---- Lakebase (Autoscaling Project) ---------------------------------
-        # Required. This binding both registers the app SP as a Postgres ROLE
-        # (so postdeploy's GRANTs can target it — without it they fail with
-        # `role "<sp>" does not exist`) and injects PGHOST / PGUSER / PGPORT /
-        # PGDATABASE / PGSSLMODE into the app. Point it at your Lakebase Project
-        # via the lakebase_project / lakebase_branch / lakebase_database_slug
-        # overrides. (Provisioned Lakebase is retired — Projects only.)
+        # Registers the app's service principal as a Postgres role (CONNECT +
+        # CREATE on the database) and injects the PG* connection variables.
         - name: postgres
           postgres:
             branch:     projects/${var.lakebase_project}/branches/${var.lakebase_branch}
             database:   projects/${var.lakebase_project}/branches/${var.lakebase_branch}/databases/${var.lakebase_database_slug}
             permission: CAN_CONNECT_AND_CREATE
-
-        # ---- SQL warehouse for Delta sync -----------------------------------
-        - name: warehouse
-          sql_warehouse:
-            id:         ${var.warehouse_id}
-            permission: CAN_USE
-
-        # ---- Secret-backed env vars ------------------------------------------
-        # DAB doesn't substitute ${var.X} inside user files like app.yaml, so
-        # workspace-specific config has to come through this binding pathway.
-        # The secret SCOPE itself is created by `deploy.sh` step 1 (not by
-        # the bundle — Terraform's databricks_secret_scope resource isn't
-        # idempotent and conflicts on re-deploys when the scope already
-        # exists). The secret VALUES are seeded by `deploy.sh` step 1 from
-        # the values in `.databricks/bundle/<target>/variable-overrides.json`.
-        - name: pg_schema
-          secret:
-            scope:      ${var.secret_scope}
-            key:        pg_schema
-            permission: READ
-        - name: lakebase_project
-          secret:
-            scope:      ${var.secret_scope}
-            key:        lakebase_project
-            permission: READ
-        - name: lakebase_branch
-          secret:
-            scope:      ${var.secret_scope}
-            key:        lakebase_branch
-            permission: READ
-        - name: volume_root
-          secret:
-            scope:      ${var.secret_scope}
-            key:        volume_root
-            permission: READ
-        - name: delta_catalog
-          secret:
-            scope:      ${var.secret_scope}
-            key:        delta_catalog
-            permission: READ
-        - name: delta_schema
-          secret:
-            scope:      ${var.secret_scope}
-            key:        delta_schema
-            permission: READ
-        # ---- Deploy-time branding (optional; blank → default icon + title) ---
-        - name: app_title
-          secret:
-            scope:      ${var.secret_scope}
-            key:        app_title
-            permission: READ
-        - name: app_logo_url
-          secret:
-            scope:      ${var.secret_scope}
-            key:        app_logo_url
-            permission: READ
-        - name: app_logo_alt
-          secret:
-            scope:      ${var.secret_scope}
-            key:        app_logo_alt
-            permission: READ
-        # ---- Admin gate: emails allowed to change Settings (deployer by default)
-        - name: admin_emails
-          secret:
-            scope:      ${var.secret_scope}
-            key:        admin_emails
-            permission: READ

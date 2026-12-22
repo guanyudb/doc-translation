@@ -42,6 +42,11 @@ dbutils.widgets.text("warehouse_id",           "", "warehouse_id")
 dbutils.widgets.text("app_name",               "doc-translation", "app_name")
 dbutils.widgets.text("secret_scope",           "doc_translation_config", "secret_scope")
 dbutils.widgets.text("app_admin_emails",       "", "app_admin_emails")
+# Model policy (server/model_policy.py). Text, not a dropdown, so an override like
+# "True" can't fail parameter binding; normalized below.
+dbutils.widgets.text("require_unity_gateway",      "true", "Only accept Unity AI Gateway model endpoints")
+dbutils.widgets.text("translation_model_endpoint", "",     "Deploy-time model endpoint")
+dbutils.widgets.text("pipeline_job_id",            "",     "This deployment's pipeline job id")
 dbutils.widgets.dropdown("enable_seed_glossary", "false", ["true", "false"],
                          "Load the shipped clinical seed glossary")
 
@@ -57,6 +62,10 @@ app_name          = dbutils.widgets.get("app_name").strip()
 secret_scope      = dbutils.widgets.get("secret_scope").strip() or "doc_translation_config"
 app_admin_emails  = dbutils.widgets.get("app_admin_emails").strip()
 enable_seed_glossary = dbutils.widgets.get("enable_seed_glossary").lower() == "true"
+require_unity_gateway = (dbutils.widgets.get("require_unity_gateway").strip().lower()
+                         not in ("false", "0", "no", "off"))
+translation_model_endpoint = dbutils.widgets.get("translation_model_endpoint").strip()
+pipeline_job_id_param = dbutils.widgets.get("pipeline_job_id").strip()
 
 for k, v in [("uc_catalog", uc_catalog), ("warehouse_id", warehouse_id),
              ("app_name", app_name), ("lakebase_project", lakebase_project)]:
@@ -70,14 +79,11 @@ print(f"app_name={app_name}")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Resolve the App service principal UUID + (re-)seed config secrets
+# MAGIC ## Resolve the App service principal
 # MAGIC
-# MAGIC Secret values are seeded by `deploy.sh` step 1 BEFORE `bundle deploy`
-# MAGIC (Apps validates secret resource bindings eagerly at app create/update
-# MAGIC time, so the keys must exist). But re-seeding here belt-and-braces:
-# MAGIC if `deploy.sh` ever produces wrong values (shell-quoting bugs, etc.),
-# MAGIC re-running just the postdeploy job repairs them. Python `put_secret`
-# MAGIC has no shell-quoting hazards.
+# MAGIC The app's config comes from the bundle (resources/app.yml `config`), so
+# MAGIC there are no secrets to seed. Grants the deployer can't make are collected
+# MAGIC as admin requests and printed at the end instead of failing the job.
 
 # COMMAND ----------
 
@@ -91,56 +97,47 @@ if not sp_uuid:
     raise SystemExit(f"could not resolve service_principal_client_id for app {app_name!r}")
 print(f"app SP UUID: {sp_uuid}")
 
-# Re-seed each config secret idempotently — self-healing if deploy.sh's step-1
-# seeding ever wrote a wrong value (Python put_secret has no shell-quoting
-# hazards).
-vol_root_value = f"/Volumes/{uc_catalog}/{uc_schema}/{uc_volume_name}"
-# Admins allowed to change Settings. Explicit override wins; else default to the
-# deploying user (this job runs AS them), so a fresh deploy is gated to the deployer.
-admin_emails_value = app_admin_emails or (w.current_user.me().user_name or "")
-app_config_secrets = {
-    "pg_schema":         pg_schema,
-    "lakebase_project":  lakebase_project,
-    "lakebase_branch":   lakebase_branch,
-    "volume_root":       vol_root_value,
-    "delta_catalog":     uc_catalog,
-    "delta_schema":      uc_schema,
-    "admin_emails":      admin_emails_value,
-}
-for k, v in app_config_secrets.items():
-    w.secrets.put_secret(scope=secret_scope, key=k, string_value=(v or ""))
-    print(f"  re-seeded {secret_scope}/{k} = {v!r}")
+# Grants this job can't make with the deployer's own permissions. Printed at the
+# end and returned in the job output, so the deploy finishes and tells you exactly
+# what to ask an admin for, instead of stopping halfway.
+admin_asks = []
+def _ask(what, fix, who):
+    admin_asks.append({"what": what, "fix": fix, "who": who})
+    print(f"  NEEDS AN ADMIN: {what}\n      ask: {who}\n      fix: {fix}")
+
+def _pipeline_job_id():
+    """This deployment's pipeline job: the id the bundle passes in, else the
+    legacy lookup by name + raw_dir (installs deployed before the parameter)."""
+    try:
+        return int(pipeline_job_id_param)
+    except (TypeError, ValueError):
+        pass
+    want_raw = f"/Volumes/{uc_catalog}/{uc_schema}/{uc_volume_name}/raw_documents"
+    for j in w.jobs.list():
+        if not (j.settings and j.settings.name == "doc-translation · auto-translate pipeline"):
+            continue
+        for t in (w.jobs.get(j.job_id).settings.tasks or []):
+            nb = getattr(t, "notebook_task", None)
+            if ((getattr(nb, "base_parameters", None) or {}) if nb else {}).get("raw_dir") == want_raw:
+                return j.job_id
+    return None
 
 # Grant the app SP CAN_MANAGE_RUN on the translation pipeline job so the app can
 # trigger a re-translate (POST /api/pairs/{id}/retranslate for DOCX runs the
 # job). The job's name isn't unique across deployments in a shared workspace, so
 # match on the notebook task's raw_dir parameter to find THIS deployment's job.
-_PIPELINE_JOB_NAME = "doc-translation · auto-translate pipeline"
-_raw_dir = f"/Volumes/{uc_catalog}/{uc_schema}/{uc_volume_name}/raw_documents"
 try:
-    _pipeline_job_id = None
-    for _j in w.jobs.list():
-        if not (_j.settings and _j.settings.name == _PIPELINE_JOB_NAME):
-            continue
-        _full = w.jobs.get(_j.job_id)
-        for _t in (_full.settings.tasks or []):
-            _nb = getattr(_t, "notebook_task", None)
-            _bp = (getattr(_nb, "base_parameters", None) or {}) if _nb else {}
-            if _bp.get("raw_dir") == _raw_dir:
-                _pipeline_job_id = _j.job_id
-                break
-        if _pipeline_job_id:
-            break
-    if _pipeline_job_id:
+    _pj_id = _pipeline_job_id()
+    if _pj_id:
         w.api_client.do(
-            "PATCH", f"/api/2.0/permissions/jobs/{_pipeline_job_id}",
+            "PATCH", f"/api/2.0/permissions/jobs/{_pj_id}",
             body={"access_control_list": [
                 {"service_principal_name": sp_uuid, "permission_level": "CAN_MANAGE_RUN"}
             ]},
         )
-        print(f"  granted app SP CAN_MANAGE_RUN on pipeline job {_pipeline_job_id}")
+        print(f"  granted app SP CAN_MANAGE_RUN on pipeline job {_pj_id}")
     else:
-        print("  [warn] pipeline job not found by raw_dir — skipped SP run grant")
+        print("  [warn] pipeline job not found — skipped SP run grant")
 except Exception as _e:
     print(f"  [warn] could not grant SP run perm on pipeline job: {_e}")
 
@@ -453,25 +450,91 @@ except RuntimeError as ex:
     else:
         raise
 
-# Grant the App SP read/write on the Delta tables AND on the UC Volume.
-# Volume names with hyphens need backtick quoting in SQL.
-volume_fqn = f"{uc_catalog}.{uc_schema}.`{uc_volume_name}`"
-for stmt in [
-    f"GRANT USE CATALOG ON CATALOG {uc_catalog} TO `{sp_uuid}`",
-    f"GRANT USE SCHEMA ON SCHEMA {DELTA_FQN} TO `{sp_uuid}`",
-    f"GRANT MODIFY, SELECT ON TABLE {DELTA_FQN}.audit_events TO `{sp_uuid}`",
-    f"GRANT MODIFY, SELECT ON TABLE {DELTA_FQN}.golden_publications TO `{sp_uuid}`",
-    f"GRANT MODIFY, SELECT ON TABLE {DELTA_FQN}.silver_review_snapshots TO `{sp_uuid}`",
-    f"GRANT MODIFY, SELECT ON TABLE {DELTA_FQN}.translation_glossary TO `{sp_uuid}`",
-    # bronze_documents is written by the watcher; the app only reads it for the
-    # pipeline status view.
-    f"GRANT SELECT ON TABLE {DELTA_FQN}.bronze_documents TO `{sp_uuid}`",
-    # The App reads .docx from raw_documents/ + translated_inplace/ and writes
-    # to translated_reviewed/ + golden/. Both READ + WRITE are needed.
-    f"GRANT READ VOLUME, WRITE VOLUME ON VOLUME {volume_fqn} TO `{sp_uuid}`",
-]:
-    _exec(stmt)
-print("ok: Delta mirror tables + Volume grants applied to App SP")
+# The app's access, granted with the deployer's own permissions where possible.
+# Anything the deployer can't grant becomes an admin request (printed at the end)
+# instead of stopping setup halfway.
+def _owner(kind, name):
+    """Who can make a grant on this object, for the admin request."""
+    try:
+        if kind == "catalog":
+            return w.catalogs.get(name).owner
+        if kind == "warehouse":
+            return w.warehouses.get(name).creator_name
+    except Exception:
+        pass
+    return None
+
+def _app_has(securable_type, full_name, privileges):
+    """True if the app's service principal already holds every privilege (direct or inherited)."""
+    try:
+        eff = w.api_client.do(
+            "GET", f"/api/2.1/unity-catalog/effective-permissions/{securable_type}/{full_name}",
+            query={"principal": sp_uuid})
+    except Exception:
+        return False
+    held = {p.get("privilege") for a in eff.get("privilege_assignments", []) for p in a.get("privileges", [])}
+    return "ALL_PRIVILEGES" in held or set(privileges) <= held
+
+def _grant(securable_type, full_name, privileges, stmt, who):
+    if _app_has(securable_type, full_name, privileges):
+        print(f"  already granted: {', '.join(privileges)} on {securable_type} {full_name}")
+        return
+    try:
+        _exec(stmt)
+        print(f"  ok: {stmt}")
+    except RuntimeError as e:
+        if "PERMISSION_DENIED" in str(e) or "does not have" in str(e).lower():
+            _ask(f"The app's service principal ({sp_uuid}) needs {', '.join(privileges)} on {securable_type} {full_name}",
+                 stmt, who)
+        else:
+            raise
+
+_cat_owner = _owner("catalog", uc_catalog)
+_grant("catalog", uc_catalog, ["USE_CATALOG"],
+       f"GRANT USE CATALOG ON CATALOG {uc_catalog} TO `{sp_uuid}`",
+       f"the owner of catalog {uc_catalog}" + (f" ({_cat_owner})" if _cat_owner else "") + ", or anyone with MANAGE on it")
+# One schema-level grant covers every table and volume in the schema, including later ones.
+_grant("schema", DELTA_FQN, ["USE_SCHEMA", "SELECT", "MODIFY", "READ_VOLUME", "WRITE_VOLUME"],
+       f"GRANT USE SCHEMA, SELECT, MODIFY, READ VOLUME, WRITE VOLUME ON SCHEMA {DELTA_FQN} TO `{sp_uuid}`",
+       f"the owner of schema {DELTA_FQN}, or anyone with MANAGE on it")
+
+# SQL warehouse: the app runs its Delta reads and writes on it.
+try:
+    w.api_client.do("PATCH", f"/api/2.0/permissions/warehouses/{warehouse_id}",
+                    body={"access_control_list": [{"service_principal_name": sp_uuid, "permission_level": "CAN_USE"}]})
+    print(f"  ok: app can use SQL warehouse {warehouse_id}")
+except Exception:
+    _wh_owner = _owner("warehouse", warehouse_id)
+    _ask(f"The app's service principal ({sp_uuid}) needs Can use on SQL warehouse {warehouse_id}",
+         f"SQL warehouse {warehouse_id} → Permissions → add service principal {sp_uuid} with Can use",
+         "the warehouse owner" + (f" ({_wh_owner})" if _wh_owner else "") + ", or anyone with Can manage on it")
+
+# Model endpoint: the Playground calls it as the app (translations run as the deployer).
+if translation_model_endpoint:
+    _mp = translation_model_endpoint.split(".")
+    if len(_mp) == 3 and all(x.strip() for x in _mp):
+        try:
+            if _app_has("model_service", translation_model_endpoint, ["EXECUTE"]):
+                print(f"  already granted: EXECUTE on {translation_model_endpoint}")
+            else:
+                w.api_client.do("PATCH", f"/api/2.1/unity-catalog/permissions/model_service/{translation_model_endpoint}",
+                                body={"changes": [{"principal": sp_uuid, "add": ["EXECUTE"]}]})
+                print(f"  ok: app can call Unity AI Gateway endpoint {translation_model_endpoint}")
+        except Exception:
+            _ask(f"The app's service principal ({sp_uuid}) needs EXECUTE on Unity AI Gateway endpoint {translation_model_endpoint}",
+                 f"databricks grants update model_service {translation_model_endpoint} "
+                 f"--json '{{\"changes\":[{{\"principal\":\"{sp_uuid}\",\"add\":[\"EXECUTE\"]}}]}}'",
+                 "the endpoint's owner, or anyone with MANAGE on it or its schema")
+    else:
+        try:
+            _ep = w.serving_endpoints.get(translation_model_endpoint)
+            w.api_client.do("PATCH", f"/api/2.0/permissions/serving-endpoints/{_ep.id}",
+                            body={"access_control_list": [{"service_principal_name": sp_uuid, "permission_level": "CAN_QUERY"}]})
+            print(f"  ok: app can query serving endpoint {translation_model_endpoint}")
+        except Exception:
+            print(f"  note: couldn't grant the app Can query on {translation_model_endpoint} "
+                  "(Databricks-hosted foundation model endpoints are usually open to all users)")
+print("ok: app grants done" + (f"; {len(admin_asks)} need an admin (listed at the end)" if admin_asks else ""))
 
 # COMMAND ----------
 
@@ -554,6 +617,27 @@ for sub in ("raw_documents", "translated_inplace", "translated_reviewed", "golde
     except Exception as e:
         print(f"exists/skipped: {p} ({type(e).__name__})")
 
+# Deploy-time policy for the app (server/model_policy.py) and the pipeline watcher.
+# Rewritten on every run so a redeploy with a changed variable takes effect.
+import io
+_deployment = {
+    "require_unity_gateway": require_unity_gateway,
+    "translation_model_endpoint": translation_model_endpoint,
+}
+try:
+    w.files.create_directory(f"{vol_root}/config")
+except Exception:
+    pass
+w.files.upload(f"{vol_root}/config/deployment.json",
+               io.BytesIO(json.dumps(_deployment, indent=2).encode("utf-8")), overwrite=True)
+print(f"ok: wrote {vol_root}/config/deployment.json {_deployment}")
+_parts = translation_model_endpoint.split(".")
+if (require_unity_gateway and translation_model_endpoint
+        and not (len(_parts) == 3 and all(x.strip() for x in _parts))):
+    print(f"WARNING: translation_model_endpoint {translation_model_endpoint!r} is not a Unity AI "
+          "Gateway endpoint (catalog.schema.endpoint). Translations will fail until Settings "
+          "uses one, or redeploy with require_unity_gateway set to false.")
+
 # COMMAND ----------
 
 # MAGIC %md
@@ -572,12 +656,11 @@ from databricks.sdk.service.jobs import (
     JobAccessControlRequest, JobPermissionLevel,
 )
 
-pipeline_jobs = [j for j in w.jobs.list()
-                 if j.settings and j.settings.name == "doc-translation · auto-translate pipeline"]
-if not pipeline_jobs:
+_trigger_job_id = _pipeline_job_id()
+if not _trigger_job_id:
     print("WARNING: pipeline job not found — was bundle deploy run?")
 else:
-    pj = pipeline_jobs[0]
+    pj = w.jobs.get(_trigger_job_id)
     trigger_url = f"{vol_root}/raw_documents/"
     w.jobs.update(
         job_id=pj.job_id,
@@ -617,9 +700,19 @@ print(f"\npostdeploy complete · app SP {sp_uuid} · catalog {uc_catalog} · sch
 
 # COMMAND ----------
 
+if admin_asks:
+    print("\n=== Admin requests: the app is fully working once these are done ===")
+    for i, req in enumerate(admin_asks, 1):
+        print(f"{i}. {req['what']}\n   Ask: {req['who']}\n   Fix: {req['fix']}")
+else:
+    print("\nAll of the app's grants are in place; nothing needs an admin.")
+
+# COMMAND ----------
+
 # dbutils.notebook.exit raises an exception — kept outside the main flow.
 dbutils.notebook.exit(json.dumps({
     "ok": True,
+    "admin_requests": admin_asks,
     "app_sp_uuid": sp_uuid,
     "uc_catalog":  uc_catalog,
     "uc_schema":   uc_schema,

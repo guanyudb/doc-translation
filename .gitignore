@@ -52,3 +52,6 @@ docs/pipeline_design_files/
 
 # Logs
 *.log
+
+# Per-install deployment targets hold workspace-specific values (see deploy/targets/README.md).
+deploy/targets/*.yml

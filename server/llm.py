@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import re
 
-from . import config
+from . import config, model_policy
 
 log = logging.getLogger("doc_translation.llm")
 
@@ -153,6 +153,8 @@ def _uc_gateway_responses(model: str, system: str, user: str, max_tokens: int) -
 def chat(model_endpoint: str, system: str, user: str, *, max_tokens: int = MAX_TOKENS) -> tuple[str, dict | None]:
     """Call the configured LLM and return (assistant_text, usage|None). Routes by endpoint
     form (UC gateway vs serving). Raises RuntimeError on an empty response."""
+    # Defense in depth: every caller should already have checked the policy.
+    model_endpoint = model_policy.check(model_endpoint)
     route = "uc_gateway" if is_uc_gateway_endpoint(model_endpoint) else "serving"
     if route == "uc_gateway":
         text, usage = _uc_gateway_responses(model_endpoint, system, user, max_tokens)

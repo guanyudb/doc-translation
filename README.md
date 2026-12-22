@@ -28,8 +28,9 @@ Apps.
 - **Instructions** — a library of named translation prompts; one is chosen (and
   frozen) per document, so editing a prompt never changes what a past document
   was translated with.
-- **Choose the model** — any Databricks chat serving endpoint or a Unity Catalog
-  **AI Gateway** endpoint, selected from Settings.
+- **Choose the model** — a Unity AI Gateway endpoint (`catalog.schema.endpoint`),
+  selected from Settings, so model access and usage are governed in Unity Catalog.
+  Deployments without Unity AI Gateway can also allow plain serving endpoints.
 - **Brand it** — set the app title and logo from Settings (the logo can be an
   `https://` URL, a `data:` URI, or a UC Volume path the app serves).
 - **Admin controls** — only the deploying user (or a configured admin list) can
@@ -44,7 +45,7 @@ Apps.
 ```
 [Upload .docx / .pdf]
       │
-      ▼  file-arrival Lakeflow job (one durable, retryable run per file)
+      ▼  Lakeflow translation job, started on upload (one durable, retryable run per file)
       ├─ DOCX → in-place OOXML translation
       └─ PDF  → parse (ai_parse_document) + element translation → .pdf.json artifact
       │
@@ -67,23 +68,38 @@ history for any document is one SQL query against the Delta tables.
 
 ## Deploy it to your workspace
 
-The repo is a portable Databricks Asset Bundle — one `./deploy.sh` from a clean
-clone after a one-time config edit.
+The repo is a portable Databricks Asset Bundle. Deploy it from a terminal with the
+Databricks CLI, or entirely inside the workspace from a Git folder, with Genie Code
+doing most of the work.
 
-**Prerequisites (target workspace):**
-- A **Unity Catalog** you can `CREATE SCHEMA` + `CREATE VOLUME` in.
-- A **Lakebase Autoscaling Project** (note its name + branch, usually `production`).
-- A **Serverless or Pro SQL warehouse** on **DBR 17.3+** (the PDF workflow uses `ai_parse_document`).
-- **Foundation Model API** access to a Claude (or other chat) endpoint.
-- Locally: **Databricks CLI v1.15+**, **Node.js**, **git**, and a CLI profile authenticated to the workspace.
+**What you need:**
+- A **Unity Catalog catalog** where you can create a schema (`CREATE SCHEMA`). The
+  deploy creates the app's schema and volume. (Admin pre-created the schema? See
+  *Using a pre-created schema* below.)
+- A **Lakebase Autoscaling project** you can manage (`CAN MANAGE`); creating your own
+  is simplest. Note its branch, usually `production`.
+- A **Serverless or Pro SQL warehouse** on **DBR 17.3+** that you can use (the PDF
+  workflow uses `ai_parse_document`).
+- A **Unity AI Gateway endpoint** (`catalog.schema.endpoint`) for a chat model that you
+  can query. Without Unity AI Gateway, set `require_unity_gateway` to `"false"` and use
+  a serving endpoint such as `databricks-claude-sonnet-4-6`.
 
-**Steps:**
+You don't need MANAGE on the catalog or Can manage on the warehouse. Setup grants the
+app's service principal what it needs using your permissions. Anything it can't grant
+(typically `USE CATALOG` on the catalog, or `Can use` on a shared warehouse) is printed
+at the end as an **admin request**, with the exact fix and who can make it. The app is
+fully working once those are done.
+
+### From a terminal (Databricks CLI)
+
+Locally: **Databricks CLI v1.31+**, **git**, and a CLI profile logged in to the
+workspace. The frontend ships prebuilt, so Node.js isn't needed.
 
 ```bash
 # 1. Clone
-git clone <repo-url> && cd doc-translation-app && git checkout main
+git clone <repo-url> && cd doc-translation && git checkout main
 
-# 2. Discover your workspace values
+# 2. Look up your workspace values
 databricks postgres list-projects  --profile <p>
 databricks postgres list-branches  projects/<project> --profile <p>
 databricks postgres list-databases projects/<project>/branches/<branch> --profile <p>
@@ -91,27 +107,56 @@ databricks warehouses list         --profile <p>
 
 # 3. Create the per-workspace config, then fill it in
 ./init.sh prod   # creates .databricks/bundle/prod/variable-overrides.json from the template
-#   edit: workspace_user_email, uc_catalog, lakebase_project, lakebase_branch,
-#         lakebase_database_slug, warehouse_id, app_name, (optional) app_admin_emails
+#   edit: uc_catalog, lakebase_project, lakebase_branch, lakebase_database_slug,
+#         warehouse_id, translation_model_endpoint, app_name, (optional) app_admin_emails
 
 # 4. Deploy
 ./deploy.sh prod --profile <p>
-#   Terraform GPG "key expired"? Run this once and re-run:
-#   export DATABRICKS_TF_EXEC_PATH=$(which terraform) DATABRICKS_TF_VERSION=1.5.7
 ```
 
-`deploy.sh` builds the app, seeds config, deploys the bundle (UC schema + volume
-+ app + jobs), runs one-time setup (schema, grants, file-arrival trigger, Delta
-tables), and starts the app. The URL prints at the end. It's idempotent — re-run
-it after any change (re-deploys require CLI v1.15+).
+`deploy.sh`:
+1. previews the deploy and **stops before anything would be deleted or recreated**,
+   which usually means a name in your config changed (set `ALLOW_DESTRUCTIVE=1` only if
+   you mean it);
+2. deploys the bundle: schema, volume, app and jobs;
+3. runs setup: Lakebase and Delta tables, volume folders, the app's grants, the upload
+   trigger. It prints any admin requests;
+4. deploys and starts the app, and prints its URL.
 
-**First run:** open the URL (Databricks SSO) and complete **Settings** — model
-endpoint and default target language. Only the deploying user (or anyone in
-`app_admin_emails`) can change Settings; everyone else reviews.
+It's safe to re-run. A service principal can deploy too; set `app_admin_emails` so a
+person can change Settings.
 
-**Smoke test:** upload a `.docx` and a `.pdf`. Each appears in the review list
-once translated (~1–3 min — both formats run on the file-arrival job). Certify a
-few paragraphs and **Download** the result.
+### From the workspace (Git folder + Genie Code)
+
+No terminal needed; everything runs as you.
+
+1. **Workspace → Create → Git folder**, with this repo's URL.
+2. Open **`install/Install`**, attach serverless compute, and run the cells up to
+   **Install the Genie Code skill**. Then open a new Genie Code chat.
+3. Ask Genie Code: **`@doc-translation-install install the app`**. It looks up your
+   options, asks for your choices, runs a read-only preflight, and writes this install's
+   config to `deploy/targets/<target>.yml` (gitignored).
+4. Deploy: open `databricks.yml` → **Deployments** (rocket icon) → **change the target
+   from `prod` to yours** → **Deploy**. If the dialog lists anything to delete or
+   recreate, cancel.
+5. Tell Genie Code it finished. It runs **Finish**: setup, then deploying and starting
+   the app, and gives you the URL and any admin requests.
+
+You can also run the notebook's cells yourself, without Genie Code.
+
+**First run (either way):** open the URL (Databricks SSO) and complete **Settings**.
+The model endpoint is pre-filled from your config; pick the default target language.
+Only admins (the deployer, or anyone in `app_admin_emails`) can change Settings;
+everyone else reviews.
+
+**Smoke test:** upload a `.docx` and a `.pdf`. Each starts translating right away and
+appears in the review list a few minutes later. Certify a few paragraphs and
+**Download** the result.
+
+**Using a pre-created schema:** if an admin created the schema for you and gave you
+MANAGE on it, attach it to your deployment once, before the first deploy:
+`databricks bundle deployment bind doc_translation_schema <catalog>.<schema> -t <target> --profile <p>`.
+The workspace path can't do this step yet, so use a new schema there.
 
 > The workspace host comes from your CLI profile, not the config file — always
 > pass `--profile <p>` (or set `DATABRICKS_HOST`).
@@ -136,40 +181,51 @@ document. The **Audit** tab shows the full history any time.
 
 ## Configuration
 
-Per-workspace values live in `.databricks/bundle/<target>/variable-overrides.json`
-(created by `./init.sh`, gitignored). Runtime settings are managed in-app from
-**Settings** and change without a redeploy.
+Per-install values live in `.databricks/bundle/<target>/variable-overrides.json`
+(CLI; created by `./init.sh`) or `deploy/targets/<target>.yml` (written by the install
+notebook). Both are gitignored. Runtime settings are managed in-app from **Settings**
+and change without a redeploy.
 
 | Setting | Where | Notes |
 |---|---|---|
-| Model endpoint | Settings | Any chat serving endpoint, or a UC AI Gateway endpoint (3-part `catalog.schema.name`) — grant the app's service principal access to it. |
+| Model endpoint | Settings (pre-filled from `translation_model_endpoint`) | A Unity AI Gateway endpoint, `catalog.schema.endpoint`. Grant it to the app's service principal (Playground) and to the deploying user (translations). |
+| Model policy | `require_unity_gateway` (config) | `"true"` (default) accepts only Unity AI Gateway endpoints, in Settings, the Playground and the pipeline. `"false"` also allows plain serving endpoints. |
 | Default target language | Settings | Pre-selected at upload; each upload can override. Source language is auto-detected. |
 | Branding (title, logo) | Settings | Logo = `https://` URL, `data:` URI, or a `/Volumes/…` path the app serves. |
-| Admins | `app_admin_emails` (config) | Comma-separated; blank = only the deploying user. |
+| Admins | `app_admin_emails` (config) | Comma-separated emails; blank = the deploying identity. Set it when a service principal deploys. |
 | Seed glossary | `enable_seed_glossary` (config) | Loads ~115 ICH/GCP clinical terms on first deploy. |
 
 ## Operations
 
 ### Updating a deployed app (after changes land on `main`)
 
-When new code is merged to `main`, redeploy with the same single command from a
-clean, up-to-date clone:
+Upgrade as the person who deployed it, from the same clone (or Git folder) and target.
 
 ```bash
 git checkout main && git pull
 ./deploy.sh <target> --profile <p>      # e.g. ./deploy.sh prod --profile <profile>
 ```
 
-`./deploy.sh` is **idempotent** and safe to re-run. Each run:
-- rebuilds the React SPA into `static/` (only when the frontend changed; `FORCE_BUILD=1` forces it),
-- re-seeds config secrets from your `variable-overrides.json`,
-- `bundle deploy` — updates the app + jobs,
-- re-runs **postdeploy** — applies any additive schema migrations and, importantly,
-  **re-attaches the file-arrival trigger** that a bare `bundle deploy` wipes,
-- pushes the new app source and restarts the app (~30s; no data involved).
+In the workspace: Git folder → **Pull**, deploy the same target, then ask Genie Code to
+finish the upgrade (or run **Finish**).
 
-Re-deploys require **Databricks CLI v1.15+** (older versions fail the app update
-with `Invalid update mask`).
+Each run:
+- rebuilds the React SPA into `static/` (only when the frontend changed; `FORCE_BUILD=1` forces it),
+- previews the deploy and stops before anything would be deleted or recreated,
+- `bundle deploy`: updates the app and jobs,
+- re-runs **setup**: applies any additive schema migrations, re-checks the app's grants,
+  and **re-attaches the upload trigger** that a bare `bundle deploy` wipes,
+- deploys the new app source and restarts the app (~30s; no data involved).
+
+**Upgrading from a version before December 2026:**
+- **Model:** only Unity AI Gateway endpoints are accepted by default. If your install
+  uses a plain serving endpoint (such as `databricks-claude-sonnet-4-6`), translations
+  stop until you switch Settings to a Gateway endpoint, or set
+  `"require_unity_gateway": "false"` in your config and redeploy.
+- **Config:** the app's settings now come from the bundle instead of a secret scope.
+  Your `variable-overrides.json` keeps working; `secret_scope` and
+  `workspace_user_email` are no longer used, and the old secret scope can be deleted.
+- **Downtime:** the app is unavailable for about 2 minutes during the first upgrade.
 
 ### Does a redeploy change your data? — No.
 
@@ -181,7 +237,7 @@ A redeploy updates **code and configuration only** — your data is preserved:
 | **Review state** — Lakebase Postgres (pairs, certifications, edits, comments, glossary, prompts) | **Preserved.** Schema changes are **additive only** (`CREATE TABLE IF NOT EXISTS`, `ALTER … ADD COLUMN IF NOT EXISTS`) — new columns/tables are added; existing rows are never dropped or reset. |
 | **Audit + publication archive** — Delta (`audit_events`, `golden_publications`, `bronze_documents`) | **Untouched** (append-only). |
 | **In-app Settings** — model endpoint, target language, branding (`config/settings.json` on the Volume) | **Preserved.** Stored on the Volume and re-read after the app restarts; your saved values override the deploy-time defaults, so **you never re-enter Settings after a redeploy**. |
-| **Config secrets / bundle variables** | Re-seeded from your `variable-overrides.json` — these are the deploy-time *defaults/fallbacks* (the in-app Settings above take precedence over them). Config, not data. |
+| **Bundle variables** | Re-read from your config on each deploy. These are deploy-time *defaults* (the in-app Settings above take precedence over them). Config, not data. |
 
 So you can redeploy as often as you like without losing documents, review
 progress, the glossary/prompt libraries, the audit trail, or your Settings —
@@ -193,19 +249,25 @@ The only things that **remove** data are **never** part of a redeploy:
 
 ### Teardown
 
-`databricks bundle destroy -t <target> --profile <p>`, then drop the Delta tables
-and the Postgres schema separately (the bundle doesn't track them). This is
-destructive — it removes the app **and its data**.
+The app, jobs, schema and volume are protected against deletion
+(`lifecycle.prevent_destroy`), so `databricks bundle destroy` refuses to remove them.
+To tear down on purpose, remove the `lifecycle` blocks from `resources/*.yml` in your
+clone, run `databricks bundle destroy -t <target> --profile <p>`, then drop the Delta
+tables and the Postgres schema separately (the bundle doesn't track them). This is
+destructive: it removes the app **and its data**.
 
 **Common issues:**
 
 | Symptom | Fix |
 |---|---|
-| `Invalid update mask` when re-deploying | Upgrade the Databricks CLI to v1.15+ (first deploys are unaffected). |
-| Uploads stuck on "Queued", never translate | Re-run the postdeploy step — a bare `bundle deploy` resets the file-arrival trigger; `./deploy.sh` always re-attaches it. |
+| Deploy stops: "would DELETE" or "would RECREATE" | A name in your config changed (app, schema or volume), so the bundle would replace the resource and lose what's in it. Put the old name back. |
+| Workspace Deploy fails: `no value assigned to required variable` | The target dropdown is still on `prod`. Choose your install's target. |
+| Setup prints admin requests | Forward each one to the owner it names; the app is fully working once they're done. |
+| Uploads stuck on "Queued" | The app starts the pipeline job on each upload; check that job's latest run for the error. |
+| Settings won't save: "not a Unity AI Gateway endpoint" | Use `catalog.schema.endpoint`, or redeploy with `require_unity_gateway: "false"`. |
 | PDF upload never finishes | Warehouse must be Serverless/Pro on DBR 17.3+ (needs `ai_parse_document`). |
-| Terraform GPG "key expired" during deploy | `export DATABRICKS_TF_EXEC_PATH=$(which terraform) DATABRICKS_TF_VERSION=1.5.7`, then re-run. |
 | Lakebase endpoint "not found" | Set `lakebase_branch` to your project's actual branch (new projects default to `production`, not `main`). |
+| `Invalid update mask` when re-deploying | Upgrade the Databricks CLI. |
 
 ---
 

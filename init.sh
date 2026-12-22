@@ -26,7 +26,7 @@ fi
 
 echo
 echo "Next steps:"
-echo "  1. Edit $DEST — fill in workspace_user_email, uc_catalog, lakebase_project,"
-echo "     lakebase_branch, lakebase_database_slug, warehouse_id, app_name"
+echo "  1. Edit $DEST — fill in uc_catalog, lakebase_project, lakebase_branch,"
+echo "     lakebase_database_slug, warehouse_id, translation_model_endpoint, app_name"
 echo "     (each field is documented in the file / variables.yml)."
 echo "  2. Deploy:  ./deploy.sh $TARGET --profile <your-databricks-cli-profile>"

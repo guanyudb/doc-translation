@@ -102,6 +102,9 @@ export interface AppSettings {
   is_configured: boolean;
   updated_at: string | null;
   updated_by: string | null;
+  // Deploy-time policy: when true, only Unity AI Gateway endpoints
+  // (catalog.schema.endpoint) are accepted. Read-only; not part of a patch.
+  require_unity_gateway?: boolean;
 }
 
 export type SettingsPatch = Partial<

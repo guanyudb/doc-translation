@@ -7,8 +7,9 @@
 variables:
   workspace_user_email:
     description: |
-      Email of the deploying user. Used for grants and as the postdeploy
-      job's `run_as`. Should match the identity in `databricks auth login`.
+      No longer used (jobs run as whoever deploys). Kept so existing
+      variable-overrides.json files stay valid.
+    default: ""
 
   uc_catalog:
     description: |
@@ -61,10 +62,19 @@ variables:
   # ---- Translation pipeline ----
   translation_model_endpoint:
     description: |
-      Foundation Model API endpoint to translate paragraph text. Must be a
-      Claude-family endpoint that supports chat completion. Check available
-      endpoints in your workspace under Serving.
-    default: databricks-claude-sonnet-4-6
+      Model endpoint the translation pipeline calls (also pre-fills the app's
+      first-run Settings, where it can be changed). With require_unity_gateway
+      on (the default) this must be a Unity AI Gateway endpoint, named
+      catalog.schema.endpoint. Leave blank to choose it in Settings instead.
+    default: ""
+  require_unity_gateway:
+    description: |
+      "true" (default): only Unity AI Gateway endpoints (catalog.schema.endpoint)
+      are accepted, in Settings, the Playground and the pipeline, so all model
+      traffic is governed in Unity Catalog. "false": plain model-serving endpoint
+      names (e.g. databricks-claude-sonnet-4-6) are also allowed, for workspaces
+      without Unity AI Gateway.
+    default: "true"
 
   translation_target_language:
     description: |
@@ -120,6 +130,16 @@ variables:
   # ---- Secrets ----
   secret_scope:
     description: |
-      Databricks secret scope name for any non-binding config values.
-      Created by `deploy.sh` if it doesn't exist.
+      No longer used (app config comes from the bundle, not a secret scope).
+      Kept so existing variable-overrides.json files stay valid.
     default: doc_translation_config
+  # ---- Branding (optional) ----
+  app_title:
+    description: App title shown in the header.
+    default: Doc Translation Review
+  app_logo_url:
+    description: "Optional logo: an https:// URL, a data: URI, or a /Volumes/... path. Blank = built-in icon."
+    default: ""
+  app_logo_alt:
+    description: Optional logo alt text. Blank = the title.
+    default: ""
