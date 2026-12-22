@@ -36,6 +36,9 @@ happens in the UI and only the user can do it: the bundle **Deploy** button.
    Use the same name for `pg_schema` as `uc_schema` unless the user says otherwise.
 4. Put the answers in the **2. Settings** cell and run it.
 5. Run **3. Preflight**. Explain each ❌ and its fix in plain words, then re-run after fixes.
+   If it flags the **Lakebase compute** (suspended, or scales to zero), explain that the
+   deploy times out on a suspended compute, and with the user's OK run the keep-awake cell
+   below Preflight.
 6. With the user's OK, run **4. Write the deployment config**.
 7. Tell the user exactly: open `databricks.yml` in this folder, click the **Deployments**
    (rocket) icon, **change the target dropdown from `prod` to `<target>`**, click **Deploy**,
@@ -61,5 +64,8 @@ Common causes:
   on each upload, so a failed or missing run is the cause.
 - **Settings won't save:** the model must be a Unity AI Gateway endpoint
   (`catalog.schema.endpoint`) unless the deployment allows serving endpoints.
+- **"Failed to grant permission on the resource postgres: DEADLINE_EXCEEDED":** the
+  Lakebase compute was suspended (scale-to-zero). With the user's OK, run the keep-awake
+  cell below Preflight, then run Finish again.
 - **Errors in the app after a deploy:** check Finish's admin requests. The app may still
   be missing a grant that only an admin can give.

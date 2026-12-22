@@ -77,7 +77,8 @@ doing most of the work.
   deploy creates the app's schema and volume. (Admin pre-created the schema? See
   *Using a pre-created schema* below.)
 - A **Lakebase Autoscaling project** you can manage (`CAN MANAGE`); creating your own
-  is simplest. Note its branch, usually `production`.
+  is simplest. Note its branch, usually `production`. Its compute must be running when
+  you deploy, so turn scale-to-zero off on it (both deploy paths check this).
 - A **Serverless or Pro SQL warehouse** on **DBR 17.3+** that you can use (the PDF
   workflow uses `ai_parse_document`).
 - A **Unity AI Gateway endpoint** (`catalog.schema.endpoint`) for a chat model that you
@@ -266,6 +267,7 @@ destructive: it removes the app **and its data**.
 | Uploads stuck on "Queued" | The app starts the pipeline job on each upload; check that job's latest run for the error. |
 | Settings won't save: "not a Unity AI Gateway endpoint" | Use `catalog.schema.endpoint`, or redeploy with `require_unity_gateway: "false"`. |
 | PDF upload never finishes | Warehouse must be Serverless/Pro on DBR 17.3+ (needs `ai_parse_document`). |
+| `Failed to grant permission on the resource postgres: DEADLINE_EXCEEDED` | The Lakebase compute was suspended (scale-to-zero). Turn it off: `databricks postgres update-endpoint projects/<p>/branches/<b>/endpoints/primary spec.no_suspension --json '{"spec": {"no_suspension": true}}' --profile <p>`, then re-run the deploy (or Finish). |
 | Lakebase endpoint "not found" | Set `lakebase_branch` to your project's actual branch (new projects default to `production`, not `main`). |
 | `Invalid update mask` when re-deploying | Upgrade the Databricks CLI. |
 

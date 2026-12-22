@@ -11,7 +11,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install --quiet "databricks-sdk>=0.100"
+# MAGIC %pip install --quiet "databricks-sdk>=0.100" "psycopg[binary]"   # psycopg: only to wake a suspended Lakebase compute
 
 # COMMAND ----------
 
@@ -91,6 +91,17 @@ print("target:", cfg.target_name())
 # COMMAND ----------
 
 ready = lib.show_checks(lib.preflight(w, cfg))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **If Preflight flagged the Lakebase compute:** run the next cell. It turns scale-to-zero
+# MAGIC off on the compute and wakes it (a small always-on cost), so the deploy doesn't time out.
+# MAGIC Then re-run Preflight.
+
+# COMMAND ----------
+
+lib.show(lib.keep_lakebase_awake(w, cfg))
 
 # COMMAND ----------
 

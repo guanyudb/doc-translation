@@ -16,6 +16,7 @@
 # Steps:
 #   0. build the frontend into static/ (skipped if already built)
 #   1. preview the deploy; stop before anything is deleted or recreated
+#      (and stop if the Lakebase compute is suspended)
 #   2. bundle deploy
 #   3. setup job: grants what the deployer can, lists the rest as admin requests
 #   4. bundle run app (source push + start)
@@ -76,6 +77,36 @@ if risky and os.environ.get("ALLOW") != "1":
     sys.exit(2)
 PYGATE
 rm -f "$PLAN_JSON"
+
+# Step 1b — the Lakebase compute must be running. Databricks creates the app's database
+# role on it when the app is created or deployed, and that times out on a suspended
+# (scaled-to-zero) compute: "Failed to grant permission on the resource postgres".
+echo "==> step 1b: check the Lakebase compute"
+OVR="$OVERRIDES" FLAGS="$EXTRA_FLAGS" python3 <<'PYLB'
+import json, os, subprocess, sys
+d = json.load(open(os.environ["OVR"]))
+flags = os.environ.get("FLAGS", "").split()
+ep = f"projects/{d.get('lakebase_project', '')}/branches/{d.get('lakebase_branch') or 'production'}/endpoints/primary"
+r = subprocess.run(["databricks", "postgres", "get-endpoint", ep, "-o", "json", *flags], capture_output=True, text=True)
+if r.returncode != 0:
+    print(f"    (couldn't read {ep}; skipping this check: {r.stderr.strip()[:200]})")
+    sys.exit(0)
+e = json.loads(r.stdout or "{}")
+st, spec = e.get("status") or {}, e.get("spec") or {}
+fix = (f"databricks postgres update-endpoint {ep} spec.no_suspension "
+       f"--json '{{\"spec\": {{\"no_suspension\": true}}}}' {' '.join(flags)}").strip()
+if st.get("current_state") != "ACTIVE":
+    print(f"    Stopped: the Lakebase compute is {st.get('current_state') or 'not running'} (scaled to zero).")
+    print("    Databricks creates the app's database role on it during the deploy, which times out on a")
+    print("    suspended compute. This turns scale-to-zero off, which also wakes it; then re-run:")
+    print(f"      {fix}")
+    sys.exit(3)
+if st.get("suspend_timeout_duration") and not spec.get("no_suspension"):
+    print(f"    Warning: the compute scales to zero after {st['suspend_timeout_duration']} idle. If it's")
+    print(f"    suspended while the app starts, the deploy times out. To turn that off:\n      {fix}")
+else:
+    print("    ok: running, scale-to-zero off")
+PYLB
 
 # Step 2 — bundle deploy (the plan above already passed the gate).
 # A lock means someone else is deploying this target right now. If a crashed
